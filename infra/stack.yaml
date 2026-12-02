@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Infrastructure as Code for Cloud-Native Distributed Rate Limiter (EC2, Security Group, S3)
+
+Parameters:
+  KeyPairName:
+    Description: Name of an existing EC2 KeyPair to enable SSH access
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: cloud-rate-limiter
+
+  InstanceType:
+    Description: Free-tier eligible EC2 instance type (use t2.micro or t3.micro)
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t2.micro
+      - t3.micro
+
+  LatestAmiId:
+    Description: Automatically resolves the latest Amazon Linux 2023 x86_64 AMI
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64'
+
+Resources:
+  # 1. Virtual Firewall (Security Group)
+  RateLimiterSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SSH, Rate Limiter API (8080), Grafana (3000), and Prometheus (9090)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH access
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+          Description: Rate Limiter Spring Boot API
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          CidrIp: 0.0.0.0/0
+          Description: Grafana Dashboard
+        - IpProtocol: tcp
+          FromPort: 9090
+          ToPort: 9090
+          CidrIp: 0.0.0.0/0
+          Description: Prometheus Metrics UI
+
+  # 2. Private S3 Bucket for Logs & Build Artifacts
+  LogsStorageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'watchguard-rate-limiter-logs-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # 3. Linux Server (EC2) with Automated Docker Bootstrap
+  RateLimiterEC2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      ImageId: !Ref LatestAmiId
+      SecurityGroupIds:
+        - !GetAtt RateLimiterSecurityGroup.GroupId
+      Tags:
+        - Key: Name
+          Value: RateLimiter-Prod-Host
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf update -y
+          dnf install -y docker git
+          systemctl start docker
+          systemctl enable docker
+          usermod -aG docker ec2-user
+
+          # Install Docker Compose v2 CLI plugin
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -SL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+Outputs:
+  InstancePublicIP:
+    Description: Public IPv4 address of the EC2 host
+    Value: !GetAtt RateLimiterEC2.PublicIp
+
+  S3BucketName:
+    Description: Created private S3 bucket for logs
+    Value: !Ref LogsStorageBucket
+
+  SSHCommand:
+    Description: Copy-paste command to connect to your server
+    Value: !Sub 'ssh -i ~/.ssh/${KeyPairName}.pem ec2-user@${RateLimiterEC2.PublicIp}'
